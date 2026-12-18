@@ -1,0 +1,138 @@
+# Base local stack (docs/04 section 2). Start with: make up
+# Optional profiles: --profile vectors --profile obs --profile cdc --profile scale --profile local-llm
+name: nexus
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nexus}
+      POSTGRES_USER: ${POSTGRES_USER:-nexus}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nexus}
+    ports:
+      # 5433 on the host: this machine's shared Postgres already owns 5432.
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - max_connections=200
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nexus} -d ${POSTGRES_DB:-nexus}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Transaction pooling for many app connections -> few DB connections.
+  # Only needed at scale (docs/03). Enable with --profile scale.
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    profiles: ["scale"]
+    environment:
+      DB_USER: ${POSTGRES_USER:-nexus}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-nexus}
+      DB_HOST: postgres
+      DB_NAME: ${POSTGRES_DB:-nexus}
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: "1000"
+      DEFAULT_POOL_SIZE: "25"
+    ports:
+      - "6432:5432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      # 6381 on the host: shared Redis instances already own 6379/6380.
+      - "6381:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # S3-compatible object storage for uploaded documents.
+  # NOTE: docs/04 specifies MinIO, but MinIO's public images are no longer
+  # pullable here, so local dev uses the Moto S3 server (same S3 API, so the
+  # app code is unchanged). See docs/adr/0001-local-s3-emulator.md.
+  objectstore:
+    image: motoserver/moto:latest
+    ports:
+      - "4566:5000"
+    environment:
+      MOTO_PORT: 5000
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python -c \"import socket; socket.create_connection(('127.0.0.1', 5000), 2)\"",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # One-shot job: create the documents bucket on first boot.
+  s3-init:
+    image: amazon/aws-cli:latest
+    depends_on:
+      objectstore:
+        condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:-test}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:-test}
+      AWS_DEFAULT_REGION: ${S3_REGION:-us-east-1}
+    entrypoint: >
+      /bin/sh -c "
+      aws --endpoint-url=http://objectstore:5000 s3 mb s3://${S3_BUCKET:-nexus-docs} || true &&
+      aws --endpoint-url=http://objectstore:5000 s3 ls &&
+      echo 'bucket ready'"
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    env_file: .env
+    # Inside the compose network, services talk on their internal ports.
+    # (.env holds host-side URLs for running tools directly on the host.)
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-nexus}:${POSTGRES_PASSWORD:-nexus}@postgres:5432/${POSTGRES_DB:-nexus}
+      REDIS_URL: redis://redis:6379/0
+      S3_ENDPOINT: http://objectstore:5000
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      objectstore:
+        condition: service_healthy
+
+  # Background jobs (Celery). Activated from Phase 3 once workers exist.
+  worker:
+    profiles: ["workers"]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-nexus}:${POSTGRES_PASSWORD:-nexus}@postgres:5432/${POSTGRES_DB:-nexus}
+      REDIS_URL: redis://redis:6379/0
+    command: ["celery", "-A", "app.workers.celery_app", "worker", "-l", "info", "-Q", "default,ingest,embed"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  redisdata:
