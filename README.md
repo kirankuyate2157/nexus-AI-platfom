@@ -31,3 +31,4 @@ while learning every concept from basic to advanced, **by implementing each appr
 | 15 | docs/15-LEARNING-PATH.md | Basic -> advanced curriculum with exercises |
 | -  | CLAUDE.md | Short rules file the agent loads every session |
 | -  | skills/*/SKILL.md | Repeatable playbooks (add vector store, add retriever, ...) |
+# nexus-AI-platfom
